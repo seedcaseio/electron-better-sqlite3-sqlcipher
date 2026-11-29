@@ -1,5 +1,9 @@
 # electron-better-sqlite3-sqlcipher
 
+[![npm version](https://img.shields.io/npm/v/electron-better-sqlite3-sqlcipher)](https://www.npmjs.com/package/electron-better-sqlite3-sqlcipher)
+[![license](https://img.shields.io/npm/l/electron-better-sqlite3-sqlcipher)](./LICENSE)
+[![node](https://img.shields.io/node/v/electron-better-sqlite3-sqlcipher)](https://nodejs.org)
+
 Builds `better-sqlite3` against SQLCipher for an Electron app, and provides a small typed API to open encrypted databases with the SQLCipher build.
 
 ## Role
