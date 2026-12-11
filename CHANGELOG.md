@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/).
 
+## 0.4.0 - 2026-12-11
+
+### Added
+
+- Raw key: `openEncryptedDatabase({ dbPath, rawKey: { key, salt? } })` and `applyRawKeyPragmas`, for a 256-bit key the app derives itself (64 lowercase hexadecimal characters; with a 128-bit salt, 32 characters, to create). No PBKDF2, no `kdf_iter`. On creation, page 1 is written at once and SQLCipher's salt is checked against the given one. The refusal of the raw key syntax inside a passphrase stays.
+- `readDatabaseSalt(dbPath)` and `DatabaseFileError` (`FILE_EXISTS`, `FILE_MISSING`, `FILE_TOO_SHORT`, `FILE_NOT_PAGE_ALIGNED`, `FILE_NOT_ENCRYPTED`): the rules on the file when the key is raw, checked before the connection is opened. Creating refuses links and leftover journal files, and removes what a failed creation made; opening checks, before any write, that the file's salt did not change since it was read. With a raw key, an already open database is never handed back.
+
 ## 0.3.0 - 2026-11-03
 
 ### Changed

@@ -29,7 +29,7 @@ Maintainer checklist for publishing a new version of `electron-better-sqlite3-sq
 
 ## 2. Choose the version
 
-Follow [Semantic Versioning](https://semver.org/). While the version is `0.x`, a breaking change bumps the minor version (`0.2.0` to `0.3.0`), anything else bumps the patch version.
+Follow [Semantic Versioning](https://semver.org/). While the version is `0.x`, a breaking change or a new feature bumps the minor version (`0.2.0` to `0.3.0`), a fix bumps the patch version.
 
 Breaking changes include: removing or renaming an export or an npm script, changing the supported Electron, `better-sqlite3` or Node.js versions, and changing SQLCipher in a way that changes the database format or default settings (existing databases must still open).
 
