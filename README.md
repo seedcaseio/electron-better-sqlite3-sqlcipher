@@ -14,15 +14,37 @@ Builds `better-sqlite3` against SQLCipher for an Electron app, and provides a sm
 
 ## Public API
 
-- `openEncryptedDatabase(options)`
+- `openEncryptedDatabase(options)`: with `passphrase` (SQLCipher derives the key with PBKDF2, `kdfIter`), or with `rawKey` (a key the app derived itself, see below).
 - `closeDatabase()`
 - `runMigrations(migrate)`
 - `isCipherAvailable(databaseCtor?)`
 - `applySecurityPragmas(db, passphrase, options?)`: rejects a passphrase containing a NUL character or written in SQLCipher's raw key syntax `x'...'`.
 - `assertCipherAvailable(db)`: throws unless the connection runs SQLCipher (`openEncryptedDatabase` already calls it).
 - `assertEncryptionActive(db)`: throws unless the key attached an encrypting codec to the connection (`PRAGMA cipher_status`). `applySecurityPragmas` calls it right after the key, before any write.
+- `applyRawKeyPragmas(db, { key, salt? }, options?)`: same as `applySecurityPragmas` with a raw key. It does not apply the rules on the file: without a salt, on an empty or missing file, SQLCipher would write a random salt. Prefer `openEncryptedDatabase`.
+- `readDatabaseSalt(dbPath)`: the salt SQLCipher stores in clear in the first 16 bytes of an existing database, as 32 lowercase hexadecimal characters.
+- `DatabaseFileError`: thrown when a file cannot be used with a raw key; its `code` is one of `FILE_EXISTS`, `FILE_MISSING`, `FILE_TOO_SHORT`, `FILE_NOT_PAGE_ALIGNED`, `FILE_NOT_ENCRYPTED`. The message never quotes the file (other file system errors, such as a permission denied, are thrown as Node.js gives them).
 - `getSqlcipherDatabaseCtor()`: `better-sqlite3` constructor bound to the SQLCipher build. Use it for every connection opened outside `openEncryptedDatabase`.
 - `resolveSqlcipherBindingPath()`, `createSqlcipherDatabaseCtor(DatabaseModule, nativeBinding)`
+
+## Raw key
+
+For an app that derives the key itself (for example with Argon2id) instead of SQLCipher's PBKDF2:
+
+```ts
+// Create: the app draws the salt, derives the key from the password and the salt.
+openEncryptedDatabase({ dbPath, rawKey: { key, salt } });
+// Open: the app reads the salt, derives the key again, and opens with the key alone.
+const salt = readDatabaseSalt(dbPath);
+openEncryptedDatabase({ dbPath, rawKey: { key } });
+```
+
+- `key`: exactly 64 lowercase hexadecimal characters (256 bits); `salt`: exactly 32 (128 bits). Anything else is refused before anything reaches the database, and the messages never include them. `kdfIter` is refused: SQLCipher runs no key derivation.
+- **Create** (with a salt): refused if anything is at the path, a link included, or if `-wal`, `-shm` or `-journal` files are left there (`FILE_EXISTS`). Page 1 is written at once and `PRAGMA cipher_salt` must equal the given salt, or the call throws: SQLCipher applies the salt only when it first writes page 1. When the creation fails after the connection was opened, the files it made are removed, so that the next attempt is not refused.
+- **Open** (without a salt): SQLCipher reads the salt from the file. A file shorter than one page would silently get a new random salt, and would never open again with this key: the file must exist (`FILE_MISSING`), hold at least one 4096-byte page (`FILE_TOO_SHORT`), whole pages only (`FILE_NOT_PAGE_ALIGNED`), and not be a plain SQLite database (`FILE_NOT_ENCRYPTED`). `readDatabaseSalt` applies the same checks. Before any write, the database is read once and its salt must be the one read before opening: a file replaced in between is refused. A failed open never removes anything.
+- A wrong key passes the file checks and fails on that first read (`file is not a database`), whatever the journal mode, without changing the file.
+- With a raw key, `openEncryptedDatabase` throws if a database is already open, instead of returning it.
+- Settings of `cipher_compatibility = 4` (page size 4096, HMAC-SHA512, no plaintext header): the salt is the first 16 bytes of the file.
 
 ## Why the SQLCipher build is loaded explicitly
 

@@ -1,3 +1,4 @@
+import * as fs from 'fs';
 import * as path from 'path';
 import type BetterSqlite3 from 'better-sqlite3';
 
@@ -18,28 +19,89 @@ export type SecurityPragmaOptions = {
   journalMode?: 'DELETE' | 'TRUNCATE' | 'PERSIST' | 'MEMORY' | 'WAL' | 'OFF';
 };
 
-export type OpenEncryptedDatabaseOptions = SecurityPragmaOptions & {
+/**
+ * A raw 256-bit key, derived by the caller (SQLCipher then skips PBKDF2).
+ * `key`: 64 lowercase hexadecimal characters. `salt`: 32 lowercase hexadecimal characters,
+ * given only to create a new database, which then stores exactly this salt; to open an
+ * existing database, leave it out (SQLCipher reads the salt from the file).
+ */
+export type RawKey = {
+  key: string;
+  salt?: string;
+};
+
+type DatabaseLocation = {
   dbPath: string;
-  passphrase: string;
   databaseCtor?: BetterSqlite3Ctor;
 };
 
+export type OpenEncryptedDatabaseOptions =
+  | (SecurityPragmaOptions & DatabaseLocation & { passphrase: string; rawKey?: undefined })
+  | (Omit<SecurityPragmaOptions, 'kdfIter'> & DatabaseLocation & { rawKey: RawKey; passphrase?: undefined });
+
+/** Why a database file cannot be used with a raw key. The message never quotes the file. */
+export type DatabaseFileErrorCode =
+  /** Creating with a salt: a file is already there. */
+  | 'FILE_EXISTS'
+  /** Opening: there is no file. */
+  | 'FILE_MISSING'
+  /** Opening: shorter than one page, so it holds no salt (SQLCipher would write a new one). */
+  | 'FILE_TOO_SHORT'
+  /** Opening: not a whole number of pages. */
+  | 'FILE_NOT_PAGE_ALIGNED'
+  /** Opening: a plain, unencrypted SQLite database. */
+  | 'FILE_NOT_ENCRYPTED';
+
+export class DatabaseFileError extends Error {
+  readonly code: DatabaseFileErrorCode;
+  constructor(code: DatabaseFileErrorCode) {
+    super(`Database file cannot be used: ${code}.`);
+    this.name = 'DatabaseFileError';
+    this.code = code;
+  }
+}
+
 const DEFAULT_KDF_ITER = 256000;
+/** SQLCipher 4 page size (cipher_compatibility = 4); the salt is the first 16 bytes of page 1. */
+const PAGE_SIZE = 4096;
+const SALT_BYTES = 16;
+const RAW_KEY = /^[0-9a-f]{64}$/;
+const RAW_SALT = /^[0-9a-f]{32}$/;
+const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'latin1');
 /** SQLCipher reads a key of this shape as raw key material and skips PBKDF2. */
 const RAW_KEY_SYNTAX = /^x'[0-9a-f]*'$/i;
 const JOURNAL_MODES: readonly string[] = ['DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY', 'WAL', 'OFF'];
 let activeDb: BetterSqlite3Database | null = null;
 
 export function openEncryptedDatabase(options: OpenEncryptedDatabaseOptions): BetterSqlite3Database {
+  const rawKey = options.rawKey;
+  if (rawKey !== undefined && activeDb) {
+    // Never hand back another database than the one this key and salt describe.
+    throw new Error('A database is already open: close it first.');
+  }
   if (activeDb) return activeDb;
+  let fileSalt: string | null = null;
+  const creating = rawKey !== undefined && rawKey !== null && rawKey.salt !== undefined;
+  if (rawKey !== undefined) {
+    if (options.passphrase !== undefined) {
+      throw new Error('Invalid options: give either a passphrase or a raw key, not both.');
+    }
+    // Every check before the connection: opening it can already create the file.
+    checkRawKeyOptions(rawKey, options);
+    fileSalt = checkRawKeyFile(options.dbPath, creating);
+  }
   const db = new (options.databaseCtor ?? getSqlcipherDatabaseCtor())(options.dbPath);
   try {
     // Check SQLCipher before any PRAGMA that writes (journal_mode=WAL): a plain SQLite
     // build must never create an unencrypted vault file. cipher_version needs no key.
     assertCipherAvailable(db);
-    applySecurityPragmas(db, options.passphrase, options);
+    if (rawKey !== undefined) applyRawKey(db, rawKey, options, fileSalt);
+    else applySecurityPragmas(db, options.passphrase, options);
   } catch (err) {
     db.close();
+    // The file did not exist before this call: remove what the failed creation left, so
+    // that the next creation is not refused (FILE_EXISTS) or the next open (FILE_TOO_SHORT).
+    if (creating && options.dbPath !== ':memory:') removeDatabaseFiles(options.dbPath);
     throw err;
   }
   activeDb = db;
@@ -108,9 +170,158 @@ export function applySecurityPragmas(
   // an encrypting codec to this connection, not just loaded a SQLCipher-capable library.
   assertEncryptionActive(db);
   db.pragma(`kdf_iter=${kdfIter}`);
+  applyConnectionPragmas(db, journalMode, options);
+}
+
+/**
+ * Same as `applySecurityPragmas` with a raw key: SQLCipher runs no PBKDF2, so there is no
+ * `kdf_iter`. With a salt (creation), checks that SQLCipher took exactly this salt.
+ * Does not apply the rules on the file (`openEncryptedDatabase` does): without a salt, on an
+ * empty or missing file, SQLCipher would write a random salt.
+ */
+export function applyRawKeyPragmas(
+  db: BetterSqlite3Database,
+  rawKey: RawKey,
+  options?: Omit<SecurityPragmaOptions, 'kdfIter'>,
+): void {
+  applyRawKey(db, rawKey, options, null);
+}
+
+/** `fileSalt`: when opening, the salt read from the file before the connection was opened. */
+function applyRawKey(
+  db: BetterSqlite3Database,
+  rawKey: RawKey,
+  options: Omit<SecurityPragmaOptions, 'kdfIter'> | undefined,
+  fileSalt: string | null,
+): void {
+  // Interpolated into PRAGMAs: checked first. The messages never include the key.
+  const journalMode = checkRawKeyOptions(rawKey, options);
+  if (options?.memorySecurity !== false) db.pragma('cipher_memory_security = ON');
+  db.pragma(`key="x'${rawKey.key}${rawKey.salt ?? ''}'"`);
+  assertEncryptionActive(db);
+  if (rawKey.salt !== undefined) {
+    // SQLCipher applies the given salt when it first writes page 1, and reports a
+    // placeholder until then: write it now, without changing anything (user_version set
+    // to its own value), so that the salt can be checked whatever the journal mode.
+    const userVersion = db.pragma('user_version', { simple: true });
+    if (!Number.isSafeInteger(userVersion)) throw new Error('Unexpected user_version.');
+    db.pragma(`user_version = ${userVersion as number}`);
+    const salt = db.pragma('cipher_salt', { simple: true }) as string | undefined;
+    if (typeof salt !== 'string' || salt.toLowerCase() !== rawKey.salt) {
+      throw new Error('SQLCipher did not take the given salt. Refusing to use the database.');
+    }
+  } else if (fileSalt !== null) {
+    // Before any write: a wrong key fails here, on the first read ("file is not a
+    // database"), and the salt must be the one read before opening (the file was not
+    // replaced in between by one that would get a new random salt).
+    db.prepare('SELECT count(*) FROM sqlite_master').get();
+    const salt = db.pragma('cipher_salt', { simple: true }) as string | undefined;
+    if (typeof salt !== 'string' || salt.toLowerCase() !== fileSalt) {
+      throw new Error('The database file changed while it was opened. Refusing to use it.');
+    }
+  }
+  applyConnectionPragmas(db, journalMode, options);
+}
+
+function applyConnectionPragmas(
+  db: BetterSqlite3Database,
+  journalMode: string,
+  options?: Omit<SecurityPragmaOptions, 'kdfIter'>,
+): void {
   db.pragma(`journal_mode = ${journalMode}`);
   db.pragma(`foreign_keys = ${options?.foreignKeys === false ? 'OFF' : 'ON'}`);
   db.pragma(`secure_delete = ${options?.secureDelete === false ? 'OFF' : 'ON'}`);
+}
+
+/** Checks a raw key and its options; returns the journal mode. */
+function checkRawKeyOptions(rawKey: RawKey, options?: Omit<SecurityPragmaOptions, 'kdfIter'>): string {
+  checkRawKey(rawKey);
+  if ((options as SecurityPragmaOptions | undefined)?.kdfIter !== undefined) {
+    throw new Error('Invalid kdfIter: not used with a raw key.');
+  }
+  const journalMode = options?.journalMode ?? 'WAL';
+  if (!JOURNAL_MODES.includes(journalMode)) {
+    throw new Error(`Invalid journalMode: expected one of ${JOURNAL_MODES.join(', ')}.`);
+  }
+  return journalMode;
+}
+
+function checkRawKey(rawKey: RawKey): void {
+  if (rawKey === null || typeof rawKey !== 'object') {
+    throw new Error('Invalid raw key: expected { key, salt? }.');
+  }
+  if (typeof rawKey.key !== 'string' || !RAW_KEY.test(rawKey.key)) {
+    throw new Error('Invalid raw key: expected 64 lowercase hexadecimal characters.');
+  }
+  if (rawKey.salt !== undefined && (typeof rawKey.salt !== 'string' || !RAW_SALT.test(rawKey.salt))) {
+    throw new Error('Invalid salt: expected 32 lowercase hexadecimal characters.');
+  }
+}
+
+/**
+ * The rules on the file when the key is raw. Creating (with a salt): no file may exist, or
+ * the salt would not be the one stored. Opening (without): SQLCipher reads the salt from the
+ * file, so the file must hold one; a shorter file would silently get a new random salt, and
+ * the database would never open again with this key. `:memory:` is not a file.
+ */
+function checkRawKeyFile(dbPath: string, creating: boolean): string | null {
+  if (dbPath === ':memory:') return null;
+  if (creating) {
+    // lstat: a link, even dangling, is a file there (SQLite would follow it). Leftover
+    // journal files of an earlier database at this path are refused too.
+    for (const p of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
+      if (pathExists(p)) throw new DatabaseFileError('FILE_EXISTS');
+    }
+    return null;
+  }
+  return readDatabaseSalt(dbPath);
+}
+
+/** True unless the path is absent (ENOENT); any other error is thrown. Links are not followed. */
+function pathExists(p: string): boolean {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+function removeDatabaseFiles(dbPath: string): void {
+  for (const p of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
+    try {
+      fs.rmSync(p, { force: true });
+    } catch {
+      // Best effort: the original error is the one to report.
+    }
+  }
+}
+
+/**
+ * The salt SQLCipher stores in clear in the first 16 bytes of an existing database, as
+ * 32 lowercase hexadecimal characters, to derive the raw key from. Throws a
+ * `DatabaseFileError` when the file cannot hold an encrypted database.
+ */
+export function readDatabaseSalt(dbPath: string): string {
+  let size: number;
+  try {
+    size = fs.statSync(dbPath).size;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw new DatabaseFileError('FILE_MISSING');
+    throw err;
+  }
+  if (size < PAGE_SIZE) throw new DatabaseFileError('FILE_TOO_SHORT');
+  if (size % PAGE_SIZE !== 0) throw new DatabaseFileError('FILE_NOT_PAGE_ALIGNED');
+  const head = Buffer.alloc(SALT_BYTES);
+  const fd = fs.openSync(dbPath, 'r');
+  try {
+    if (fs.readSync(fd, head, 0, SALT_BYTES, 0) !== SALT_BYTES) throw new DatabaseFileError('FILE_TOO_SHORT');
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (head.equals(SQLITE_HEADER)) throw new DatabaseFileError('FILE_NOT_ENCRYPTED');
+  return head.toString('hex');
 }
 
 /** Throws unless the connection runs SQLCipher. Call it on every connection the app opens. */
