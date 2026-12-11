@@ -298,10 +298,108 @@ function removeDatabaseFiles(dbPath: string): void {
   }
 }
 
+/** Name the copy is attached under while `exportEncryptedCopy` runs. */
+const COPY_SCHEMA = 'sqlcipher_export_copy';
+
+/**
+ * Writes an encrypted copy of `db` into a new file at `targetPath`, under another raw key,
+ * to change the key without touching the database itself: the caller then checks the copy
+ * and renames it over the database. Uses `sqlcipher_export` into a database attached with
+ * `x'<key><salt>'`, then copies `user_version` and `application_id`, which
+ * `sqlcipher_export` leaves out. Implicit rowids (no `INTEGER PRIMARY KEY`) and
+ * `auto_vacuum` are not kept. The copy uses the rollback journal (no `-wal` file left)
+ * with `synchronous = FULL`: once this returns, the copy is on disk. Checks that the copy
+ * is encrypted (`cipher_status`) before writing it, and its salt afterwards.
+ *
+ * Without `rawKey.salt`, the copy keeps the salt of `db`, read through the connection.
+ * (Never read it with `readDatabaseSalt` while the database is open: see there.)
+ * Nothing may exist at `targetPath` (`FILE_EXISTS`, journal files included); the file is
+ * created readable by its owner only. On any error, what was written there is removed,
+ * as far as the system allows. The messages never include the key.
+ */
+export function exportEncryptedCopy(db: BetterSqlite3Database, targetPath: string, rawKey: RawKey): void {
+  checkRawKey(rawKey);
+  if (typeof targetPath !== 'string' || targetPath === '' || targetPath === ':memory:') {
+    throw new Error('Invalid target path: expected a file path.');
+  }
+  // `synchronous` and ATTACH cannot change inside a transaction.
+  if (db.inTransaction) throw new Error('exportEncryptedCopy cannot run inside a transaction.');
+  // Absolute: SQLite would read a path starting with "file:" as a URI, and write elsewhere.
+  const copyPath = path.resolve(targetPath);
+  checkRawKeyFile(copyPath, true);
+  const copySalt = rawKey.salt ?? readOpenDatabaseSalt(db);
+  // Read before attaching: interpolated into PRAGMAs below.
+  // `Number`: BigInt on a connection with `defaultSafeIntegers`.
+  const userVersion = Number(db.pragma('user_version', { simple: true }));
+  const applicationId = Number(db.pragma('application_id', { simple: true }));
+  if (!Number.isSafeInteger(userVersion) || !Number.isSafeInteger(applicationId)) {
+    throw new Error('Unexpected user_version or application_id.');
+  }
+  createEmptyFile(copyPath);
+  let attached = false;
+  try {
+    // Bound parameters: neither the path nor the key is written into the SQL text.
+    db.prepare(`ATTACH DATABASE ? AS ${COPY_SCHEMA} KEY ?`).run(copyPath, `x'${rawKey.key}${copySalt}'`);
+    attached = true;
+    const status = db.pragma(`${COPY_SCHEMA}.cipher_status`, { simple: true }) as string | number | undefined;
+    if (String(status) !== '1') {
+      throw new Error('SQLCipher encryption is not active on the copy. Refusing to write it.');
+    }
+    db.pragma(`${COPY_SCHEMA}.journal_mode = DELETE`);
+    db.pragma(`${COPY_SCHEMA}.synchronous = FULL`);
+    db.prepare(`SELECT sqlcipher_export('${COPY_SCHEMA}')`).get();
+    db.pragma(`${COPY_SCHEMA}.user_version = ${userVersion}`);
+    db.pragma(`${COPY_SCHEMA}.application_id = ${applicationId}`);
+    const salt = db.pragma(`${COPY_SCHEMA}.cipher_salt`, { simple: true }) as string | undefined;
+    if (typeof salt !== 'string' || salt.toLowerCase() !== copySalt) {
+      throw new Error('SQLCipher did not take the given salt for the copy. Refusing to use it.');
+    }
+    db.exec(`DETACH DATABASE ${COPY_SCHEMA}`);
+    attached = false;
+    // The copy is closed: reading its file drops no lock.
+    if (readDatabaseSalt(copyPath) !== copySalt) {
+      throw new Error('The copy does not start with the given salt. Refusing to use it.');
+    }
+  } catch (err) {
+    if (attached) {
+      try {
+        db.exec(`DETACH DATABASE ${COPY_SCHEMA}`);
+      } catch {
+        // Best effort: the original error is the one to report.
+      }
+    }
+    removeDatabaseFiles(copyPath);
+    throw err;
+  }
+}
+
+/** The salt of an open database, through its connection: opening its file would drop its locks. */
+function readOpenDatabaseSalt(db: BetterSqlite3Database): string {
+  const salt = db.pragma('cipher_salt', { simple: true }) as string | undefined;
+  if (typeof salt !== 'string' || !RAW_SALT.test(salt.toLowerCase())) {
+    throw new Error('The salt of the open database could not be read.');
+  }
+  return salt.toLowerCase();
+}
+
+/** Creates the file, for its owner only; refuses one that appeared since the checks. */
+function createEmptyFile(filePath: string): void {
+  try {
+    fs.closeSync(fs.openSync(filePath, 'wx', 0o600));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw new DatabaseFileError('FILE_EXISTS');
+    throw err;
+  }
+}
+
 /**
  * The salt SQLCipher stores in clear in the first 16 bytes of an existing database, as
  * 32 lowercase hexadecimal characters, to derive the raw key from. Throws a
  * `DatabaseFileError` when the file cannot hold an encrypted database.
+ *
+ * Only while the database is closed in this process: on Linux and macOS, closing any
+ * descriptor of a file drops every lock the process holds on it, SQLite's included. On an
+ * open database, use `PRAGMA cipher_salt`.
  */
 export function readDatabaseSalt(dbPath: string): string {
   let size: number;

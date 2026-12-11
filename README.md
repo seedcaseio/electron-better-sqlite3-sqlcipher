@@ -22,7 +22,8 @@ Builds `better-sqlite3` against SQLCipher for an Electron app, and provides a sm
 - `assertCipherAvailable(db)`: throws unless the connection runs SQLCipher (`openEncryptedDatabase` already calls it).
 - `assertEncryptionActive(db)`: throws unless the key attached an encrypting codec to the connection (`PRAGMA cipher_status`). `applySecurityPragmas` calls it right after the key, before any write.
 - `applyRawKeyPragmas(db, { key, salt? }, options?)`: same as `applySecurityPragmas` with a raw key. It does not apply the rules on the file: without a salt, on an empty or missing file, SQLCipher would write a random salt. Prefer `openEncryptedDatabase`.
-- `readDatabaseSalt(dbPath)`: the salt SQLCipher stores in clear in the first 16 bytes of an existing database, as 32 lowercase hexadecimal characters.
+- `readDatabaseSalt(dbPath)`: the salt SQLCipher stores in clear in the first 16 bytes of an existing database, as 32 lowercase hexadecimal characters. Only while the database is closed in this process (see below).
+- `exportEncryptedCopy(db, targetPath, { key, salt? })`: writes an encrypted copy of an open database into a new file, under another raw key (see below).
 - `DatabaseFileError`: thrown when a file cannot be used with a raw key; its `code` is one of `FILE_EXISTS`, `FILE_MISSING`, `FILE_TOO_SHORT`, `FILE_NOT_PAGE_ALIGNED`, `FILE_NOT_ENCRYPTED`. The message never quotes the file (other file system errors, such as a permission denied, are thrown as Node.js gives them).
 - `getSqlcipherDatabaseCtor()`: `better-sqlite3` constructor bound to the SQLCipher build. Use it for every connection opened outside `openEncryptedDatabase`.
 - `resolveSqlcipherBindingPath()`, `createSqlcipherDatabaseCtor(DatabaseModule, nativeBinding)`
@@ -45,6 +46,26 @@ openEncryptedDatabase({ dbPath, rawKey: { key } });
 - A wrong key passes the file checks and fails on that first read (`file is not a database`), whatever the journal mode, without changing the file.
 - With a raw key, `openEncryptedDatabase` throws if a database is already open, instead of returning it.
 - Settings of `cipher_compatibility = 4` (page size 4096, HMAC-SHA512, no plaintext header): the salt is the first 16 bytes of the file.
+
+### Changing the key
+
+`PRAGMA rekey` rewrites the database itself, in place. `exportEncryptedCopy` leaves it untouched and writes a copy instead, which the app checks, then renames over the database:
+
+```ts
+exportEncryptedCopy(db, `${dbPath}.new`, { key: newKey });
+// 1. Write nothing more to db: it would not be in the copy.
+// 2. Open the copy alone with newKey, check its contents, close it.
+// 3. Close db, then check that no -wal, -shm or -journal file is left beside either file:
+//    an old -wal would be read with the new database. fsync the folder, so that a power
+//    loss cannot bring one back.
+// 4. Rename the copy over dbPath, then fsync the folder again.
+```
+
+- Without a `salt`, the copy keeps the salt of the database, read through the connection. Do not read it with `readDatabaseSalt` while the database is open: on Linux and macOS, closing any descriptor of a file drops every lock the process holds on it, SQLite's included, and another process could then write to the database.
+- The copy is attached with the key and the path as bound parameters (never written into the SQL text; the `verbose` option of `better-sqlite3`, meant for debugging, does print bound values), checked to be encrypted (`cipher_status`) before anything is written to it, then filled by `sqlcipher_export`. `user_version` and `application_id`, which `sqlcipher_export` leaves out, are copied too.
+- Not kept: the rowids of tables without an `INTEGER PRIMARY KEY`, which are renumbered, and `auto_vacuum`. The copy uses the cipher settings a new database would get (`cipher_default_*`).
+- The copy uses the rollback journal and `synchronous = FULL`: when the call returns, the copy is written and no `-wal` file is left beside it. Its salt is checked, through SQLCipher and then in the first 16 bytes of the file. The file is created for its owner only (`0600`).
+- Nothing may be at `targetPath` (`FILE_EXISTS`, journal files included), and `db` must not be inside a transaction. On any error, the copy is detached and what was written at `targetPath` is removed, as far as the system allows; the database itself is never changed.
 
 ## Why the SQLCipher build is loaded explicitly
 

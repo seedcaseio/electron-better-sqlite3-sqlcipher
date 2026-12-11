@@ -10,6 +10,7 @@ import {
   closeDatabase,
   createSqlcipherDatabaseCtor,
   DatabaseFileError,
+  exportEncryptedCopy,
   isCipherAvailable,
   openEncryptedDatabase,
   readDatabaseSalt,
@@ -542,6 +543,173 @@ describe('raw key', () => {
     expect(codeOf(file('partial', Buffer.concat([page, page.subarray(0, 100)])))).toBe('FILE_NOT_PAGE_ALIGNED');
     const plain = Buffer.concat([Buffer.from('SQLite format 3\0', 'latin1'), Buffer.alloc(4096 - 16)]);
     expect(codeOf(file('plain', plain))).toBe('FILE_NOT_ENCRYPTED');
+    fs.rmSync(dir, { recursive: true });
+  });
+});
+
+describe('exportEncryptedCopy', () => {
+  const KEY = 'cd'.repeat(32);
+  const SALT = '0123456789abcdef0123456789abcdef';
+  const OTHER_SALT = 'fedcba9876543210fedcba9876543210';
+
+  type Options = {
+    copyStatus?: string;
+    copySalt?: string;
+    fileSalt?: string;
+    failExport?: boolean;
+    userVersion?: unknown;
+    sourceSalt?: unknown;
+    inTransaction?: boolean;
+    failAttach?: boolean;
+  };
+
+  // A fake source connection: the export writes a copy file starting with `fileSalt`.
+  function createSourceDb(target: string, o: Options = {}) {
+    const calls: string[] = [];
+    const bound: unknown[][] = [];
+    const db = {
+      inTransaction: o.inTransaction ?? false,
+      pragma(query: string, options?: { simple?: boolean }) {
+        calls.push(query);
+        if (query === 'cipher_salt') return 'sourceSalt' in o ? o.sourceSalt : SALT.toUpperCase();
+        if (query === 'user_version') return o.userVersion ?? 7;
+        if (query === 'application_id') return 9;
+        if (query === 'sqlcipher_export_copy.cipher_status') return o.copyStatus ?? '1';
+        if (query === 'sqlcipher_export_copy.cipher_salt' && options?.simple) return o.copySalt ?? SALT;
+        return undefined;
+      },
+      prepare(sql: string) {
+        return {
+          run: (...args: unknown[]) => {
+            calls.push(sql);
+            bound.push(args);
+            if (o.failAttach) throw new Error('unable to open database');
+          },
+          get: () => {
+            calls.push(sql);
+            if (o.failExport) throw new Error('disk I/O error');
+            const head = Buffer.from(o.fileSalt ?? SALT, 'hex');
+            fs.writeFileSync(target, Buffer.concat([head, Buffer.alloc(4096 - 16)]));
+            fs.writeFileSync(`${target}-journal`, 'left over');
+          },
+        };
+      },
+      exec(sql: string) {
+        calls.push(sql);
+        if (sql.startsWith('DETACH')) fs.rmSync(`${target}-journal`, { force: true });
+      },
+    };
+    return { db: db as unknown as Parameters<typeof exportEncryptedCopy>[0], calls, bound };
+  }
+
+  function tempTarget() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlcipher-adapter-copy-'));
+    return { dir, target: path.join(dir, 'vault.sqlite.new') };
+  }
+
+  it('attaches the copy with bound parameters, checks it is encrypted, then exports and keeps the metadata', () => {
+    const { dir, target } = tempTarget();
+    const { db, calls, bound } = createSourceDb(target);
+    exportEncryptedCopy(db, target, { key: KEY, salt: SALT });
+    expect(bound).toEqual([[target, `x'${KEY}${SALT}'`]]);
+    // The key never appears in the SQL text.
+    expect(calls.some((c) => c.includes(KEY))).toBe(false);
+    const at = (c: string) => calls.indexOf(c);
+    expect(at('sqlcipher_export_copy.cipher_status')).toBeGreaterThan(at('ATTACH DATABASE ? AS sqlcipher_export_copy KEY ?'));
+    expect(at('sqlcipher_export_copy.cipher_status')).toBeLessThan(at('sqlcipher_export_copy.journal_mode = DELETE'));
+    expect(at('sqlcipher_export_copy.synchronous = FULL')).toBeLessThan(at("SELECT sqlcipher_export('sqlcipher_export_copy')"));
+    expect(calls).toContain('sqlcipher_export_copy.user_version = 7');
+    expect(calls).toContain('sqlcipher_export_copy.application_id = 9');
+    expect(calls[calls.length - 1]).toBe('DETACH DATABASE sqlcipher_export_copy');
+    expect(fs.existsSync(target)).toBe(true);
+    fs.rmSync(dir, { recursive: true });
+  });
+
+  it('checks its input before touching the database, never echoing the key', () => {
+    const { dir, target } = tempTarget();
+    const { db, calls } = createSourceDb(target);
+    const message = (fn: () => void) => {
+      try {
+        fn();
+      } catch (err) {
+        return err instanceof DatabaseFileError ? err.code : (err as Error).message;
+      }
+      return 'no error';
+    };
+    const refused = message(() => exportEncryptedCopy(db, target, { key: KEY.toUpperCase(), salt: SALT }));
+    expect(refused).toMatch(/Invalid raw key/);
+    expect(refused.toLowerCase()).not.toContain(KEY);
+    expect(message(() => exportEncryptedCopy(db, target, { key: KEY, salt: 'x' }))).toMatch(/Invalid salt/);
+    expect(message(() => exportEncryptedCopy(db, ':memory:', { key: KEY, salt: SALT }))).toMatch(/Invalid target path/);
+    expect(message(() => exportEncryptedCopy(db, '', { key: KEY, salt: SALT }))).toMatch(/Invalid target path/);
+    for (const existing of [target, `${target}-wal`, `${target}-journal`]) {
+      fs.writeFileSync(existing, 'x');
+      expect(message(() => exportEncryptedCopy(db, target, { key: KEY, salt: SALT }))).toBe('FILE_EXISTS');
+      fs.rmSync(existing);
+    }
+    expect(calls).toEqual([]);
+    const { db: odd } = createSourceDb(target, { userVersion: '7; DROP TABLE t' });
+    expect(message(() => exportEncryptedCopy(odd, target, { key: KEY, salt: SALT }))).toMatch(/Unexpected user_version/);
+    fs.rmSync(dir, { recursive: true });
+  });
+
+  it('keeps the salt of the open database by default, read through its connection', () => {
+    const { dir, target } = tempTarget();
+    const { db, bound } = createSourceDb(target);
+    exportEncryptedCopy(db, target, { key: KEY });
+    expect(bound).toEqual([[target, `x'${KEY}${SALT}'`]]);
+    fs.rmSync(dir, { recursive: true });
+  });
+
+  it('reads the version of a connection that returns BigInt', () => {
+    const { dir, target } = tempTarget();
+    const { db, calls } = createSourceDb(target, { userVersion: BigInt(7) });
+    exportEncryptedCopy(db, target, { key: KEY });
+    expect(calls).toContain('sqlcipher_export_copy.user_version = 7');
+    fs.rmSync(dir, { recursive: true });
+  });
+
+  it('refuses a source without a readable salt, or inside a transaction, and creates nothing', () => {
+    const { dir, target } = tempTarget();
+    const run = (o: Options) => () => exportEncryptedCopy(createSourceDb(target, o).db, target, { key: KEY });
+    expect(run({ sourceSalt: undefined })).toThrow(/salt of the open database/);
+    expect(run({ sourceSalt: 'x' })).toThrow(/salt of the open database/);
+    expect(run({ inTransaction: true })).toThrow(/inside a transaction/);
+    expect(fs.readdirSync(dir)).toEqual([]);
+    fs.rmSync(dir, { recursive: true });
+  });
+
+  it('never gives SQLite a path it would read as a URI', () => {
+    const { dir, target } = tempTarget();
+    const { db, bound } = createSourceDb(target);
+    // A relative path that starts with "file:": taken as a file name, whose folder is missing.
+    expect(() => exportEncryptedCopy(db, `file:${target}`, { key: KEY })).toThrow(/ENOENT/);
+    expect(bound).toEqual([]);
+    expect(fs.readdirSync(dir)).toEqual([]);
+    fs.rmSync(dir, { recursive: true });
+  });
+
+  it('removes the file it created when the copy cannot be attached', () => {
+    const { dir, target } = tempTarget();
+    const { db, calls } = createSourceDb(target, { failAttach: true });
+    expect(() => exportEncryptedCopy(db, target, { key: KEY })).toThrow(/unable to open/);
+    expect(calls.some((c) => c.startsWith('DETACH'))).toBe(false);
+    expect(fs.readdirSync(dir)).toEqual([]);
+    fs.rmSync(dir, { recursive: true });
+  });
+
+  it.each([
+    ['the copy is not encrypted', { copyStatus: '0' }, /not active on the copy/],
+    ['the export fails', { failExport: true }, /disk I\/O error/],
+    ['SQLCipher reports another salt', { copySalt: OTHER_SALT }, /did not take the given salt/],
+    ['the file starts with another salt', { fileSalt: OTHER_SALT }, /does not start with the given salt/],
+  ])('detaches and removes the copy when %s', (_case, options, error) => {
+    const { dir, target } = tempTarget();
+    const { db, calls } = createSourceDb(target, options);
+    expect(() => exportEncryptedCopy(db, target, { key: KEY, salt: SALT })).toThrow(error);
+    expect(calls.filter((c) => c === 'DETACH DATABASE sqlcipher_export_copy')).toHaveLength(1);
+    expect(fs.readdirSync(dir)).toEqual([]);
+    if (options.copyStatus) expect(calls).not.toContain("SELECT sqlcipher_export('sqlcipher_export_copy')");
     fs.rmSync(dir, { recursive: true });
   });
 });

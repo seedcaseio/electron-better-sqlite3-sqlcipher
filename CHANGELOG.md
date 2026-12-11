@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- `exportEncryptedCopy(db, targetPath, { key, salt? })`: an encrypted copy of an open database in a new file, under another raw key, to change the key without rewriting the database in place (`sqlcipher_export` into a database attached with bound parameters, encryption checked before any write, `user_version` and `application_id` copied, rollback journal and `synchronous = FULL`, salt checked, the database's own by default). Refuses an existing target (`FILE_EXISTS`) and removes the copy on any error.
+- `readDatabaseSalt`: documented that it must not be called on a database open in the same process (on Linux and macOS, it would drop SQLite's locks).
+
 ## 0.4.0 - 2026-12-11
 
 ### Added
