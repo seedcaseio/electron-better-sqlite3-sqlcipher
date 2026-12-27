@@ -29,7 +29,7 @@ These are documented in the README and are not considered vulnerabilities:
 
 - `cipher_memory_security` is best effort: freed SQLite allocations are zeroed, but locking memory in RAM can silently fail (`RLIMIT_MEMLOCK` on Linux, working set on Windows).
 - A connection opened with `getSqlcipherDatabaseCtor()` outside `openEncryptedDatabase` must call `assertCipherAvailable` itself.
-- Only Linux is tested. Windows must be revalidated, macOS is not supported yet.
+- Linux is tested. Windows must be revalidated. macOS is tested on Apple Silicon only.
 
 ## Supply chain
 

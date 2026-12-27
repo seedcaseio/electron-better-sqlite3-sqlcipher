@@ -26,6 +26,7 @@ Please open an issue to discuss the use case before writing code.
 
 - Node.js >= 22.14.0
 - Linux: `build-essential`, `python3` and the OpenSSL 3.x development headers (`libssl-dev`)
+- macOS: the Xcode Command Line Tools
 - To regenerate the SQLCipher amalgamation only: `git` and `gpg`
 
 ### Getting Started

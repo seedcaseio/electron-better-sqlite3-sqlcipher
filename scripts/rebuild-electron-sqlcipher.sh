@@ -27,6 +27,17 @@ if [ ! -f "$AMALGAMATION_DIR/sqlite3.c" ] || [ ! -f "$AMALGAMATION_DIR/sqlite3.h
   exit 1
 fi
 
+# Crypto provider: CommonCrypto on macOS (part of the system, nothing to install or ship),
+# OpenSSL elsewhere. Both read and write the same database format.
+if [ "$(uname -s)" = "Darwin" ]; then
+  CRYPTO_DEFINE='-DSQLCIPHER_CRYPTO_CC'
+  CRYPTO_LDFLAGS='-framework Security -framework CoreFoundation'
+else
+  CRYPTO_DEFINE='-DSQLCIPHER_CRYPTO_OPENSSL'
+  CRYPTO_LDFLAGS='-Wl,--no-as-needed -lcrypto'
+fi
+SQLCIPHER_FLAGS="-DSQLITE_HAS_CODEC -DSQLITE_TEMP_STORE=2 -DSQLITE_EXTRA_INIT=sqlcipher_extra_init -DSQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown $CRYPTO_DEFINE -DHAVE_STDINT_H=1"
+
 echo "Rebuilding better-sqlite3 for Electron $ELECTRON_VERSION using SQLCipher amalgamation..."
 
 (
@@ -38,9 +49,9 @@ echo "Rebuilding better-sqlite3 for Electron $ELECTRON_VERSION using SQLCipher a
   # Pin it to "info": an env value wins over .npmrc and npx passes it down unchanged.
   # npx --no: fail instead of downloading an unlocked node-gyp from the registry.
   # Keep comments out of the continued command below: they would cut it in two.
-  CFLAGS='-DSQLITE_HAS_CODEC -DSQLITE_TEMP_STORE=2 -DSQLITE_EXTRA_INIT=sqlcipher_extra_init -DSQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown -DSQLCIPHER_CRYPTO_OPENSSL -DHAVE_STDINT_H=1' \
-  CXXFLAGS='-DSQLITE_HAS_CODEC -DSQLITE_TEMP_STORE=2 -DSQLITE_EXTRA_INIT=sqlcipher_extra_init -DSQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown -DSQLCIPHER_CRYPTO_OPENSSL -DHAVE_STDINT_H=1' \
-  LDFLAGS='-Wl,--no-as-needed -lcrypto' \
+  CFLAGS="$SQLCIPHER_FLAGS" \
+  CXXFLAGS="$SQLCIPHER_FLAGS" \
+  LDFLAGS="$CRYPTO_LDFLAGS" \
   env -u NPM_CONFIG_LOGLEVEL npm_config_loglevel=info npx --no -- node-gyp rebuild \
     --release \
     --force_build=1 \

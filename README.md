@@ -8,7 +8,7 @@ Builds `better-sqlite3` against SQLCipher for an Electron app, and provides a sm
 
 ## Role
 
-- Compiles the host app's `better-sqlite3` with the vendored SQLCipher amalgamation (OpenSSL crypto provider).
+- Compiles the host app's `better-sqlite3` with the vendored SQLCipher amalgamation (crypto provider: CommonCrypto on macOS, OpenSSL elsewhere).
 - Provides a small typed adapter around `better-sqlite3` + SQLCipher PRAGMAs.
 - Keeps native encryption concerns outside the app's business and UI layers.
 
@@ -102,15 +102,17 @@ Host app resolution:
 
 ## Platforms
 
-Linux: supported and tested. Windows: supported, to be revalidated after the move to Electron 45, better-sqlite3 13 and SQLCipher 4.20. macOS: not supported yet, never tested.
+Linux: supported and tested. Windows: supported, to be revalidated after the move to Electron 45, better-sqlite3 13 and SQLCipher 4.20. macOS: builds and runs on Apple Silicon (macOS 15), Intel not tested.
 
 - Linux: the bundled Bash scripts build and check the runtime.
 - Windows: the host app runs its own build (same `node-gyp` flags and amalgamation) and must ship the OpenSSL DLLs next to the executable.
-- macOS: the link step uses GNU `ld` flags (`-Wl,--no-as-needed`), so the build script needs adapting before it can be tested.
+- macOS: the same Bash scripts build with CommonCrypto, part of the system: no OpenSSL to install or ship. The database format is the same on every platform.
 
 ## System dependencies
 
 Linux: `build-essential`, `python3` and the OpenSSL 3.x development headers (`libssl-dev`). SQLCipher 4.7+ no longer supports OpenSSL older than 3.0.
+
+macOS: the Xcode Command Line Tools (`xcode-select --install`).
 
 ## SQLCipher version
 

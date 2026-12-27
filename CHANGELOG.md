@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- macOS (Apple Silicon): the build script uses CommonCrypto, part of the system, instead of OpenSSL. Same database format as on Linux and Windows.
+
 ## 0.5.0 - 2026-12-12
 
 ### Added
